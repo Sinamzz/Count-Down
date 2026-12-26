@@ -250,7 +250,7 @@ a {
   position: relative;
 }
 
-/* خط کوتاه زیر «پسر» به‌عنوان تنها لهجه‌ی تصویری صفحه */
+/* خط کوتاه زیر «نمونده» به‌عنوان تنها لهجه‌ی تصویری صفحه */
 .headline__accent::after {
   content: '';
   position: absolute;

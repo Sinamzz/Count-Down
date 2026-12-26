@@ -104,7 +104,7 @@ function updateCountdown() {
       finished = true;
       document.body.classList.add('is-finished');
       els.examDate.textContent = FINISHED_TEXT;
-      document.title = 'رسید پسر!';
+      document.title = 'رسید!';
     }
   } else if (finished) {
     finished = false;
