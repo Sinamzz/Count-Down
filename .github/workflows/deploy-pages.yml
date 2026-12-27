@@ -5,9 +5,10 @@ on:
     branches: [master]
     paths:
       - 'public/**'
+      - '.github/scripts/**'
       - '.github/workflows/deploy-pages.yml'
   schedule:
-    # هر روز ساعت ۸:۰۵ صبح به وقت تهران؛ برای تازه موندن توضیح پیش‌نمایش لینک در آینه‌ی GitHub Pages
+    # هر روز ساعت ۸:۰۵ صبح به وقت تهران؛ آپدیت تصویر و متن پیش‌نمایش لینک
     - cron: '35 4 * * *'
   workflow_dispatch:
 
@@ -32,19 +33,34 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Update link preview day count
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install OG image dependencies
+        run: |
+          npm install --prefix .github/scripts playwright-core --no-audit --no-fund --loglevel=error
+          python3 -m pip install --quiet pillow
+
+      - name: Generate OG preview image
+        run: |
+          node .github/scripts/generate-og.mjs
+          python3 .github/scripts/resize-og.py
+
+      - name: Update link preview text
         run: node .github/scripts/update-meta.mjs
 
-      - name: Commit updated description if changed
+      - name: Commit updated preview files if changed
         run: |
-          if git diff --quiet -- public/index.html; then
-            echo "No meta change to commit."
+          if git diff --quiet -- public/index.html public/og-image.png; then
+            echo "No preview changes to commit."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add public/index.html
-          git commit -m "Update link preview countdown"
+          git add public/index.html public/og-image.png
+          git commit -m "Update daily link preview"
           git pull --rebase origin master
           git push origin HEAD:master
 
