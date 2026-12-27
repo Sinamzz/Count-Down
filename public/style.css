@@ -106,6 +106,14 @@ html.has-object-hover * {
   cursor: pointer !important;
 }
 
+/* وقتی یکی از اجرام رو گرفته‌ای و می‌کشی */
+html.is-dragging-object,
+html.is-dragging-object * {
+  cursor: grabbing !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
 ::selection {
   background: #fafafa;
   color: #060606;
@@ -229,6 +237,12 @@ a {
   margin: 0 auto;
   padding: clamp(36px, 6vh, 80px) var(--pad);
   text-align: center;
+  touch-action: none; /* برای درگ‌کردن اجرام روی موبایل */
+}
+
+/* اگه توی صفحه‌های خیلی کوتاه محتوا جا نشد، اسکرول لمسی برگرده */
+html.allow-page-scroll .stage {
+  touch-action: pan-y;
 }
 
 .headline {

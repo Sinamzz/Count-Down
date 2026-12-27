@@ -185,6 +185,23 @@ function createStars(world) {
   return points;
 }
 
+/* ---------- ثابت‌های فیزیک ---------- */
+
+const MASS = { ico: 1.15, knot: 0.85, torus: 0.95, dodeca: 0.75, cube: 1.65, octa: 1.1 };
+const COLLISION_RADIUS = { ico: 0.86, knot: 0.96, torus: 0.82, dodeca: 0.7, cube: 0.84, octa: 0.84 };
+const WALL_MARGIN = 0.26;
+const WALL_RESTITUTION = 0.8;
+const BODY_RESTITUTION = 0.86;
+const AIR_DRAG = 0.36; // 1/s
+const ANGULAR_DRAG = 0.9; // 1/s
+const THROW_BOOST = 1.5; // ضریب پرتاب برای اینکه حس تند و بازیگوش بده
+const MAX_THROW_SPEED = 22; // world units / sec
+const MAX_ANGULAR_SPEED = 8; // rad / sec
+const CLICK_MOVE_LIMIT = 6; // px
+const CLICK_TIME_LIMIT = 550; // ms
+
+const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
+
 /* ---------- راه‌اندازی ---------- */
 
 export function initBackground(canvas, options = {}) {
@@ -235,7 +252,6 @@ export function initBackground(canvas, options = {}) {
   const built = buildObjects();
   const hitGeometry = new THREE.SphereGeometry(1, 8, 6);
   const hitMaterial = new THREE.MeshBasicMaterial({ visible: false });
-  const hitTargets = [];
   const activeHitTargets = [];
   const objects = [];
 
@@ -257,16 +273,26 @@ export function initBackground(canvas, options = {}) {
       motion: MOTION[name],
       base: new THREE.Vector3(),
       baseRot: new THREE.Euler(),
-      scale: 1,
+      pos: new THREE.Vector3(),
       angle: new THREE.Vector3(),
+      vel: new THREE.Vector2(),
+      angVel: new THREE.Vector3(),
+      grabOffset: new THREE.Vector2(),
+      scale: 1,
+      radius: 0.5,
+      mass: MASS[name] || 1,
       hover: 0,
       spinBoost: 0,
       spinKick: 0,
       pop: 0,
+      dynamic: false,
+      dragging: false,
+      wasDynamic: false,
+      restTimer: 0,
     };
 
     hit.userData.entry = entry;
-    hitTargets.push(hit);
+    activeHitTargets.push(hit);
     objects.push(entry);
   }
 
@@ -279,10 +305,6 @@ export function initBackground(canvas, options = {}) {
   };
 
   const pointer = {
-    x: 0,
-    y: 0,
-    targetX: 0,
-    targetY: 0,
     ndcX: 0,
     ndcY: 0,
     inside: false,
@@ -292,18 +314,69 @@ export function initBackground(canvas, options = {}) {
 
   const raycaster = new THREE.Raycaster();
   const ndc = new THREE.Vector2();
+  const dragWorld = new THREE.Vector2();
+  const dragTargetWorld = new THREE.Vector2();
 
   const reduceQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
   const network = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
   let motionAllowed = !reduceQuery.matches && !(network && network.saveData);
   let pageVisible = !document.hidden;
   let hovered = null;
+  let drag = null;
+
+  /* ---------- هندسه‌ی صفحه و کمکی‌های فیزیک ---------- */
+
+  function cameraBoundsAt(z, radius) {
+    const tanHalf = Math.tan((camera.fov * DEG) / 2);
+    const halfH = tanHalf * Math.max(0.5, camera.position.z - z);
+    const halfW = halfH * camera.aspect;
+    return {
+      minX: -halfW + radius + WALL_MARGIN,
+      maxX: halfW - radius - WALL_MARGIN,
+      minY: -halfH + radius + WALL_MARGIN,
+      maxY: halfH - radius - WALL_MARGIN,
+    };
+  }
+
+  function pointerToWorld(ndcX, ndcY, z, target) {
+    const tanHalf = Math.tan((camera.fov * DEG) / 2);
+    const halfH = tanHalf * Math.max(0.5, camera.position.z - z);
+    const halfW = halfH * camera.aspect;
+    target.set(ndcX * halfW, ndcY * halfH);
+    return target;
+  }
+
+  function clampAngVel(entry) {
+    if (entry.angVel.lengthSq() > MAX_ANGULAR_SPEED * MAX_ANGULAR_SPEED) {
+      entry.angVel.setLength(MAX_ANGULAR_SPEED);
+    }
+  }
+
+  function clampDynamicInside(entry) {
+    const b = cameraBoundsAt(entry.base.z, entry.radius);
+    if (entry.pos.x < b.minX) {
+      entry.pos.x = b.minX;
+      if (entry.vel.x < 0) entry.vel.x = 0;
+    } else if (entry.pos.x > b.maxX) {
+      entry.pos.x = b.maxX;
+      if (entry.vel.x > 0) entry.vel.x = 0;
+    }
+    if (entry.pos.y < b.minY) {
+      entry.pos.y = b.minY;
+      if (entry.vel.y < 0) entry.vel.y = 0;
+    } else if (entry.pos.y > b.maxY) {
+      entry.pos.y = b.maxY;
+      if (entry.vel.y > 0) entry.vel.y = 0;
+    }
+  }
 
   /* ---------- چیدمان ---------- */
 
   function applyLayout() {
+    cancelDrag();
     const layout = LAYOUTS[state.mode] || LAYOUTS.wide;
     activeHitTargets.length = 0;
+
     for (const entry of objects) {
       const item = layout.items[entry.name];
       if (!item) {
@@ -315,6 +388,15 @@ export function initBackground(canvas, options = {}) {
       entry.base.set(item.pos[0], item.pos[1], item.pos[2]);
       entry.baseRot.set(item.rot[0], item.rot[1], item.rot[2]);
       entry.scale = item.scale;
+      entry.radius = (COLLISION_RADIUS[entry.name] || 0.8) * item.scale;
+      entry.pos.copy(entry.base);
+      entry.vel.set(0, 0);
+      entry.angVel.set(0, 0, 0);
+      entry.angle.set(0, 0, 0);
+      entry.dynamic = false;
+      entry.dragging = false;
+      entry.restTimer = 0;
+      entry.grabOffset.set(0, 0);
       entry.group.position.copy(entry.base);
       entry.group.scale.setScalar(item.scale);
       entry.group.rotation.copy(entry.baseRot);
@@ -324,8 +406,13 @@ export function initBackground(canvas, options = {}) {
   /* ---------- ری‌کست و هاور ---------- */
 
   function updateHover() {
-    let hitEntry = null;
+    if (drag) {
+      hovered = drag.entry;
+      root.classList.remove('has-object-hover');
+      return;
+    }
 
+    let hitEntry = null;
     if (motionAllowed && pointer.inside && !pointer.overUI) {
       ndc.set(pointer.ndcX, pointer.ndcY);
       raycaster.setFromCamera(ndc, camera);
@@ -342,56 +429,401 @@ export function initBackground(canvas, options = {}) {
     );
   }
 
+  /* ---------- درگ، پرتاب و برخورد ---------- */
+
+  function startDrag(entry, event) {
+    const now = performance.now();
+    pointerToWorld(pointer.ndcX, pointer.ndcY, entry.base.z, dragWorld);
+
+    entry.wasDynamic = entry.dynamic;
+    entry.pos.copy(entry.group.position);
+    entry.vel.set(0, 0);
+    entry.dynamic = true;
+    entry.dragging = true;
+    entry.restTimer = 0;
+    entry.grabOffset.set(entry.pos.x - dragWorld.x, entry.pos.y - dragWorld.y);
+    entry.pop = Math.max(entry.pop, 0.32);
+
+    const captureTarget = event.target instanceof Element ? event.target : null;
+
+    drag = {
+      entry,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      startTime: now,
+      moved: 0,
+      samples: [{ x: dragWorld.x, y: dragWorld.y, t: now }],
+      captureTarget,
+    };
+
+    if (captureTarget && typeof captureTarget.setPointerCapture === 'function') {
+      try {
+        captureTarget.setPointerCapture(event.pointerId);
+      } catch (error) {
+        // pointer capture اختیاریه
+      }
+    }
+
+    hovered = entry;
+    root.classList.remove('has-object-hover');
+    root.classList.add('is-dragging-object');
+  }
+
+  function updateDragPointer(event) {
+    if (!drag) return;
+    setPointerFromEvent(event);
+    pointerToWorld(pointer.ndcX, pointer.ndcY, drag.entry.base.z, dragWorld);
+    const now = performance.now();
+
+    drag.samples.push({ x: dragWorld.x, y: dragWorld.y, t: now });
+    while (drag.samples.length > 2 && now - drag.samples[0].t > 180) {
+      drag.samples.shift();
+    }
+
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    drag.moved = Math.max(drag.moved, Math.hypot(dx, dy));
+  }
+
+  function getThrowVelocity() {
+    if (!drag) return { x: 0, y: 0 };
+    const samples = drag.samples;
+    const last = samples[samples.length - 1];
+    const now = performance.now();
+
+    // اگه کاربر چند لحظه ثابت نگه داشته و بعد رها کرده، سرعت پرتاب صفر می‌شه
+    if (now - last.t > 160) return { x: 0, y: 0 };
+
+    const recent = samples.filter((sample) => last.t - sample.t <= 140);
+    if (recent.length < 2) return { x: 0, y: 0 };
+
+    const first = recent[0];
+    const dt = (last.t - first.t) / 1000;
+    if (dt < 0.012) return { x: 0, y: 0 };
+
+    let vx = ((last.x - first.x) / dt) * THROW_BOOST;
+    let vy = ((last.y - first.y) / dt) * THROW_BOOST;
+    const speed = Math.hypot(vx, vy);
+    if (speed < 0.25) return { x: 0, y: 0 };
+
+    if (speed > MAX_THROW_SPEED) {
+      const k = MAX_THROW_SPEED / speed;
+      vx *= k;
+      vy *= k;
+    }
+    return { x: vx, y: vy };
+  }
+
+  function endDrag(cancelled = false, event = null) {
+    if (!drag) return;
+    const { entry, pointerId, startTime, moved, captureTarget } = drag;
+    const now = performance.now();
+    const wasFastClick = !cancelled && moved <= CLICK_MOVE_LIMIT && now - startTime <= CLICK_TIME_LIMIT;
+    const velocity = cancelled || wasFastClick ? { x: 0, y: 0 } : getThrowVelocity();
+
+    entry.dragging = false;
+
+    if (wasFastClick) {
+      // کلیک ساده: همون افکت کلاسیک قبلی
+      if (!entry.wasDynamic) {
+        entry.dynamic = false;
+        entry.vel.set(0, 0);
+        entry.pos.copy(entry.base);
+      } else {
+        entry.dynamic = true;
+        entry.vel.set(0, 0);
+        entry.restTimer = 0;
+        clampDynamicInside(entry);
+      }
+      entry.pop = 1;
+      entry.spinKick = Math.min(3.8, entry.spinKick + 2.7);
+      if (onActivate && event) onActivate(event.clientX, event.clientY, entry.name);
+    } else if (!cancelled) {
+      const noThrow = velocity.x === 0 && velocity.y === 0;
+      if (!entry.wasDynamic && noThrow && moved <= CLICK_MOVE_LIMIT) {
+        // فقط نگه داشته و بدون جابه‌جایی رها کرده
+        entry.dynamic = false;
+        entry.vel.set(0, 0);
+        entry.pos.copy(entry.base);
+      } else {
+        entry.dynamic = true;
+        entry.vel.set(velocity.x, velocity.y);
+        entry.restTimer = 0;
+        // چرخش ناشی از پرتاب
+        entry.angVel.x += -velocity.y * 0.22;
+        entry.angVel.y += velocity.x * 0.18;
+        entry.angVel.z += (velocity.x - velocity.y) * 0.08;
+        clampAngVel(entry);
+        entry.pop = Math.max(entry.pop, 0.35);
+        clampDynamicInside(entry);
+      }
+    } else {
+      entry.vel.set(0, 0);
+      if (!entry.wasDynamic) {
+        entry.dynamic = false;
+        entry.pos.copy(entry.base);
+      }
+    }
+
+    if (captureTarget && typeof captureTarget.releasePointerCapture === 'function') {
+      try {
+        captureTarget.releasePointerCapture(pointerId);
+      } catch (error) {
+        // ignore
+      }
+    }
+
+    drag = null;
+    root.classList.remove('is-dragging-object');
+    hovered = null;
+  }
+
+  function cancelDrag() {
+    if (drag) endDrag(true);
+  }
+
+  function resolveCollision(a, b) {
+    const aDynamic = a.dynamic;
+    const bDynamic = b.dynamic;
+    if (!aDynamic && !bDynamic) return;
+
+    const ax = aDynamic ? a.pos.x : a.group.position.x;
+    const ay = aDynamic ? a.pos.y : a.group.position.y;
+    const bx = bDynamic ? b.pos.x : b.group.position.x;
+    const by = bDynamic ? b.pos.y : b.group.position.y;
+
+    let dx = bx - ax;
+    let dy = by - ay;
+    let dist = Math.hypot(dx, dy);
+    const minDist = a.radius + b.radius;
+    if (dist >= minDist) return;
+
+    if (dist < 1e-4) {
+      dx = (Math.random() - 0.5) * 0.02 || 0.01;
+      dy = Math.random() * 0.02 || 0.01;
+      dist = Math.hypot(dx, dy);
+    }
+
+    if (!a.dynamic) {
+      a.pos.set(ax, ay, a.base.z);
+      a.dynamic = true;
+      a.vel.set(0, 0);
+      a.angVel.set(0, 0, 0);
+      a.restTimer = 0;
+    }
+    if (!b.dynamic) {
+      b.pos.set(bx, by, b.base.z);
+      b.dynamic = true;
+      b.vel.set(0, 0);
+      b.angVel.set(0, 0, 0);
+      b.restTimer = 0;
+    }
+
+    const nx = dx / dist;
+    const ny = dy / dist;
+    const invA = a.dragging ? 0 : 1 / a.mass;
+    const invB = b.dragging ? 0 : 1 / b.mass;
+    const invSum = invA + invB;
+    if (invSum === 0) return;
+
+    const overlap = minDist - dist;
+    a.pos.x -= nx * overlap * (invA / invSum);
+    a.pos.y -= ny * overlap * (invA / invSum);
+    b.pos.x += nx * overlap * (invB / invSum);
+    b.pos.y += ny * overlap * (invB / invSum);
+
+    clampDynamicInside(a);
+    clampDynamicInside(b);
+
+    const rvx = b.vel.x - a.vel.x;
+    const rvy = b.vel.y - a.vel.y;
+    const vn = rvx * nx + rvy * ny;
+
+    if (vn < 0) {
+      const impulse = (-(1 + BODY_RESTITUTION) * vn) / invSum;
+      a.vel.x -= impulse * nx * invA;
+      a.vel.y -= impulse * ny * invA;
+      b.vel.x += impulse * nx * invB;
+      b.vel.y += impulse * ny * invB;
+
+      const hit = Math.abs(vn);
+      if (hit > 0.35) {
+        const popValue = Math.min(0.55, 0.1 + hit * 0.04);
+        a.pop = Math.max(a.pop, popValue);
+        b.pop = Math.max(b.pop, popValue);
+
+        const kick = Math.min(2.3, hit * 0.28);
+        a.angVel.x += (Math.random() - 0.5) * kick;
+        a.angVel.y += (Math.random() - 0.5) * kick;
+        a.angVel.z += (Math.random() - 0.5) * kick * 1.3;
+        b.angVel.x += (Math.random() - 0.5) * kick;
+        b.angVel.y += (Math.random() - 0.5) * kick;
+        b.angVel.z += (Math.random() - 0.5) * kick * 1.3;
+        clampAngVel(a);
+        clampAngVel(b);
+        a.restTimer = 0;
+        b.restTimer = 0;
+      }
+    }
+  }
+
   /* ---------- حلقه‌ی انیمیشن ---------- */
 
   function updateScene(dt) {
     state.elapsed += dt;
     const t = state.elapsed;
 
-    // پارالاکس نرم با حرکت موس
-    const ease = Math.min(1, dt * 3.2);
-    pointer.x += (pointer.targetX - pointer.x) * ease;
-    pointer.y += (pointer.targetY - pointer.y) * ease;
-    world.rotation.y = pointer.x * 0.055;
-    world.rotation.x = -pointer.y * 0.035;
+    // ۱) هاور، پاپ و چرخش اضافه
+    for (const entry of objects) {
+      if (!entry.group.visible) continue;
+      const isHovered = hovered === entry || (drag && drag.entry === entry);
+      entry.spinBoost += ((isHovered ? 1 : 0) - entry.spinBoost) * Math.min(1, dt * (isHovered ? 7.5 : 2.4));
+      if (entry.spinKick > 0.001) entry.spinKick *= Math.exp(-dt * 1.7);
+      else entry.spinKick = 0;
+      if (entry.pop > 0.001) entry.pop *= Math.exp(-dt * 5.5);
+      else entry.pop = 0;
+      entry.hover += ((isHovered ? 1 : 0) - entry.hover) * Math.min(1, dt * 9);
+    }
 
+    // ۲) حرکت شیء در حال درگ (دنبال موس با کمی نرمی)
+    if (drag) {
+      const entry = drag.entry;
+      pointerToWorld(pointer.ndcX, pointer.ndcY, entry.base.z, dragTargetWorld);
+      dragTargetWorld.x += entry.grabOffset.x;
+      dragTargetWorld.y += entry.grabOffset.y;
+
+      const b = cameraBoundsAt(entry.base.z, entry.radius);
+      dragTargetWorld.x = clamp(dragTargetWorld.x, b.minX, b.maxX);
+      dragTargetWorld.y = clamp(dragTargetWorld.y, b.minY, b.maxY);
+
+      const follow = Math.min(1, dt * 20);
+      const prevX = entry.pos.x;
+      const prevY = entry.pos.y;
+      entry.pos.x += (dragTargetWorld.x - entry.pos.x) * follow;
+      entry.pos.y += (dragTargetWorld.y - entry.pos.y) * follow;
+
+      if (dt > 0.0001) {
+        entry.vel.set((entry.pos.x - prevX) / dt, (entry.pos.y - prevY) / dt);
+        if (entry.vel.lengthSq() > (MAX_THROW_SPEED * 1.15) ** 2) {
+          entry.vel.setLength(MAX_THROW_SPEED * 1.15);
+        }
+      }
+
+      const targetAngX = clamp(-entry.vel.y * 0.28, -5, 5);
+      const targetAngY = clamp(entry.vel.x * 0.28, -5, 5);
+      const k = Math.min(1, dt * 12);
+      entry.angVel.x += (targetAngX - entry.angVel.x) * k;
+      entry.angVel.y += (targetAngY - entry.angVel.y) * k;
+      entry.angVel.z += (0 - entry.angVel.z) * k * 0.6;
+      entry.dynamic = true;
+      entry.restTimer = 0;
+    }
+
+    // ۳) فیزیک آزاد: اینرسی، اصطکاک هوا، برخورد با دیواره‌ها
+    for (const entry of objects) {
+      if (!entry.group.visible || entry.dragging || !entry.dynamic) continue;
+
+      // اصطکاک هوا + میرایی بیشتر در سرعت‌های کم تا جرم بالاخره آروم بگیره
+      const currentSpeed = entry.vel.length();
+      const drag = AIR_DRAG + (currentSpeed < 2.4 ? 1.25 : 0);
+      entry.vel.multiplyScalar(Math.exp(-dt * drag));
+      entry.pos.x += entry.vel.x * dt;
+      entry.pos.y += entry.vel.y * dt;
+
+      const bounds = cameraBoundsAt(entry.base.z, entry.radius);
+      let bounced = false;
+
+      if (entry.pos.x < bounds.minX) {
+        entry.pos.x = bounds.minX;
+        if (entry.vel.x < 0) {
+          entry.vel.x = -entry.vel.x * WALL_RESTITUTION;
+          bounced = true;
+        }
+      } else if (entry.pos.x > bounds.maxX) {
+        entry.pos.x = bounds.maxX;
+        if (entry.vel.x > 0) {
+          entry.vel.x = -entry.vel.x * WALL_RESTITUTION;
+          bounced = true;
+        }
+      }
+
+      if (entry.pos.y < bounds.minY) {
+        entry.pos.y = bounds.minY;
+        if (entry.vel.y < 0) {
+          entry.vel.y = -entry.vel.y * WALL_RESTITUTION;
+          bounced = true;
+        }
+      } else if (entry.pos.y > bounds.maxY) {
+        entry.pos.y = bounds.maxY;
+        if (entry.vel.y > 0) {
+          entry.vel.y = -entry.vel.y * WALL_RESTITUTION;
+          bounced = true;
+        }
+      }
+
+      if (bounced) {
+        const impact = entry.vel.length();
+        entry.pop = Math.max(entry.pop, Math.min(0.6, 0.12 + impact * 0.035));
+        entry.angVel.x += (Math.random() - 0.5) * Math.min(2.2, impact * 0.28);
+        entry.angVel.y += (Math.random() - 0.5) * Math.min(2.2, impact * 0.28);
+        entry.angVel.z += (Math.random() - 0.5) * Math.min(2.6, impact * 0.35);
+        clampAngVel(entry);
+      }
+
+      const speed = entry.vel.length();
+      const spin = entry.angVel.length();
+      if (speed < 0.08 && spin < 0.4) entry.restTimer += dt;
+      else entry.restTimer = 0;
+
+      if (entry.restTimer > 0.7) {
+        entry.vel.set(0, 0);
+        entry.angVel.set(0, 0, 0);
+        entry.pos.x = clamp(entry.pos.x, bounds.minX, bounds.maxX);
+        entry.pos.y = clamp(entry.pos.y, bounds.minY, bounds.maxY);
+        entry.base.x = entry.pos.x;
+        entry.base.y = entry.pos.y;
+        entry.dynamic = false;
+        entry.restTimer = 0;
+      }
+    }
+
+    // ۴) برخورد بین اجرام با هم (جرم‌دار)
+    const visible = objects.filter((entry) => entry.group.visible);
+    for (let i = 0; i < visible.length; i++) {
+      for (let j = i + 1; j < visible.length; j++) {
+        resolveCollision(visible[i], visible[j]);
+      }
+    }
+
+    // ۵) اعمال نهایی روی صحنه
     for (const entry of objects) {
       if (!entry.group.visible) continue;
       const { group, base, baseRot, motion } = entry;
 
-      const isHovered = hovered === entry;
-      // چرخش اضافه‌ی هاور و کلیک
-      entry.spinBoost += ((isHovered ? 1 : 0) - entry.spinBoost) * Math.min(1, dt * (isHovered ? 7.5 : 2.4));
-      if (entry.spinKick > 0.001) entry.spinKick *= Math.exp(-dt * 1.7);
-      else entry.spinKick = 0;
-
-      if (entry.pop > 0.001) {
-        entry.pop *= Math.exp(-dt * 5.5);
-      } else {
-        entry.pop = 0;
+      if (!entry.dragging) {
+        entry.angVel.multiplyScalar(Math.exp(-dt * ANGULAR_DRAG));
+        if (entry.angVel.lengthSq() < 0.0004) entry.angVel.set(0, 0, 0);
       }
 
       const spinFactor = 1 + entry.spinBoost * 4.6 + entry.spinKick;
+      entry.angle.x += (motion.spin[0] * spinFactor + entry.angVel.x) * dt;
+      entry.angle.y += (motion.spin[1] * spinFactor + entry.angVel.y) * dt;
+      entry.angle.z += (motion.spin[2] * spinFactor + entry.angVel.z) * dt;
+      group.rotation.set(baseRot.x + entry.angle.x, baseRot.y + entry.angle.y, baseRot.z + entry.angle.z);
 
-      // چرخش تجمعی (با تغییر ضریب چرخش، پرش نداریم)
-      entry.angle.x += motion.spin[0] * spinFactor * dt;
-      entry.angle.y += motion.spin[1] * spinFactor * dt;
-      entry.angle.z += motion.spin[2] * spinFactor * dt;
+      if (entry.dynamic) {
+        group.position.x = entry.pos.x;
+        group.position.y = entry.pos.y;
+      } else {
+        group.position.x = base.x + Math.sin(t * motion.speed * 0.55 + motion.phase * 1.7) * motion.ampX;
+        group.position.y = base.y + Math.sin(t * motion.speed + motion.phase) * motion.ampY;
+      }
+      group.position.z = base.z;
 
-      group.rotation.x = baseRot.x + entry.angle.x;
-      group.rotation.y = baseRot.y + entry.angle.y;
-      group.rotation.z = baseRot.z + entry.angle.z;
+      const scaleValue = entry.scale * (1 + entry.hover * 0.055 + entry.pop * 0.14 + (entry.dragging ? 0.035 : 0));
+      group.scale.setScalar(scaleValue);
 
-      // شناور بودن آروم
-      group.position.x = base.x + Math.sin(t * motion.speed * 0.55 + motion.phase * 1.7) * motion.ampX;
-      group.position.y = base.y + Math.sin(t * motion.speed + motion.phase) * motion.ampY;
-
-      // بزرگ‌نمایی نرم هنگام هاور + پاپ هنگام کلیک
-      const hoverScale = 1 + entry.hover * 0.055 + entry.pop * 0.14;
-      group.scale.setScalar(entry.scale * hoverScale);
-      entry.hover += ((isHovered ? 1 : 0) - entry.hover) * Math.min(1, dt * 9);
-
-      // پررنگ‌تر شدن خطوط سیمی هنگام هاور
       for (const fade of entry.fades) {
         fade.mat.opacity = Math.min(1, fade.base + (1 - fade.base) * 0.85 * entry.hover);
       }
@@ -404,16 +836,23 @@ export function initBackground(canvas, options = {}) {
   }
 
   function resetPose() {
-    pointer.x = pointer.y = pointer.targetX = pointer.targetY = 0;
+    cancelDrag();
     pointer.inside = false;
+    pointer.overUI = false;
     hovered = null;
-    root.classList.remove('has-object-hover');
-    world.rotation.set(0, 0, 0);
+    root.classList.remove('has-object-hover', 'is-dragging-object');
     stars.rotation.set(0, 0, 0);
     stars.material.opacity = 0.52;
 
     for (const entry of objects) {
       entry.angle.set(0, 0, 0);
+      entry.angVel.set(0, 0, 0);
+      entry.vel.set(0, 0);
+      entry.pos.copy(entry.base);
+      entry.grabOffset.set(0, 0);
+      entry.dynamic = false;
+      entry.dragging = false;
+      entry.restTimer = 0;
       entry.hover = 0;
       entry.spinBoost = 0;
       entry.spinKick = 0;
@@ -470,7 +909,7 @@ export function initBackground(canvas, options = {}) {
     camera.aspect = aspect;
     const tanHalfFov = Math.tan((camera.fov * DEG) / 2);
     if (nextMode === 'wide') {
-      camera.position.z = THREE.MathUtils.clamp(6.8 / (tanHalfFov * aspect), 8.8, 13.2);
+      camera.position.z = clamp(6.8 / (tanHalfFov * aspect), 8.8, 13.2);
     } else {
       camera.position.z = Math.max(2.8 / (tanHalfFov * aspect), 5.05 / tanHalfFov);
     }
@@ -503,8 +942,6 @@ export function initBackground(canvas, options = {}) {
     pointer.type = event.pointerType || 'mouse';
     pointer.ndcX = (event.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
     pointer.ndcY = -(event.clientY / Math.max(1, window.innerHeight)) * 2 + 1;
-    pointer.targetX = pointer.ndcX;
-    pointer.targetY = -pointer.ndcY;
     const target = event.target;
     pointer.overUI = target instanceof Element && Boolean(target.closest('a, button, input, textarea, select, label'));
   }
@@ -513,34 +950,49 @@ export function initBackground(canvas, options = {}) {
     'pointermove',
     (event) => {
       if (!motionAllowed) return;
+
+      if (drag) {
+        if (event.pointerId === drag.pointerId) {
+          event.preventDefault();
+          updateDragPointer(event);
+        }
+        return;
+      }
+
       if (event.pointerType === 'touch') {
         pointer.inside = false;
         updateHover();
         return;
       }
+
       setPointerFromEvent(event);
       pointer.inside = true;
       updateHover();
     },
-    { passive: true }
+    { passive: false }
   );
 
   function releasePointer() {
     pointer.inside = false;
     pointer.overUI = false;
-    updateHover();
+    if (!drag) updateHover();
   }
 
   window.addEventListener('pointerout', (event) => {
     if (!event.relatedTarget) releasePointer();
   });
-  window.addEventListener('blur', releasePointer);
+
+  window.addEventListener('blur', () => {
+    if (drag) endDrag(true);
+    releasePointer();
+  });
 
   window.addEventListener(
     'pointerdown',
     (event) => {
-      if (!motionAllowed) return;
+      if (!motionAllowed || drag) return;
       if (event.pointerType === 'mouse' && event.button !== 0) return;
+
       const target = event.target;
       if (target instanceof Element && target.closest('a, button, input, textarea, select, label')) return;
 
@@ -551,13 +1003,32 @@ export function initBackground(canvas, options = {}) {
       const hits = raycaster.intersectObjects(activeHitTargets, false);
       if (hits.length === 0) return;
 
-      const entry = hits[0].object.userData.entry;
-      entry.pop = 1;
-      entry.spinKick = Math.min(3.8, entry.spinKick + 2.7);
-      if (onActivate) onActivate(event.clientX, event.clientY, entry.name);
+      event.preventDefault();
+      startDrag(hits[0].object.userData.entry, event);
+    },
+    { passive: false }
+  );
+
+  window.addEventListener(
+    'pointerup',
+    (event) => {
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      // فقط مسافت نهایی رو ثبت کن؛ نمونه‌ی تکراری برای سرعت پرتاب اضافه نکن
+      const dx = event.clientX - drag.startX;
+      const dy = event.clientY - drag.startY;
+      drag.moved = Math.max(drag.moved, Math.hypot(dx, dy));
+      endDrag(false, event);
     },
     { passive: true }
   );
+
+  window.addEventListener('pointercancel', (event) => {
+    if (drag && event.pointerId === drag.pointerId) endDrag(true);
+  });
+
+  window.addEventListener('lostpointercapture', (event) => {
+    if (drag && event.pointerId === drag.pointerId) endDrag(true);
+  });
 
   document.addEventListener('visibilitychange', () => {
     pageVisible = !document.hidden;
@@ -592,8 +1063,7 @@ export function initBackground(canvas, options = {}) {
   canvas.addEventListener('webglcontextlost', (event) => {
     event.preventDefault();
     stop();
-    root.classList.remove('has-object-hover');
-    root.classList.remove('scene-ready');
+    root.classList.remove('has-object-hover', 'is-dragging-object', 'scene-ready');
   });
 
   // شروع

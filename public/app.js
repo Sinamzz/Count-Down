@@ -127,6 +127,16 @@ document.addEventListener('visibilitychange', () => {
 
 tick();
 
+/* اگه محتوا از ارتفاع صفحه بیشتر شد (مثلاً صفحه‌های خیلی کوتاه)، اسکرول لمسی فعال بمونه */
+function updatePageScrollClass() {
+  const overflowing = document.documentElement.scrollHeight > window.innerHeight + 4;
+  document.documentElement.classList.toggle('allow-page-scroll', overflowing);
+}
+
+updatePageScrollClass();
+window.addEventListener('resize', updatePageScrollClass, { passive: true });
+window.addEventListener('load', updatePageScrollClass);
+
 /* ---------- شناسه‌ی بازدیدکننده + ثبت بازدید ---------- */
 const VISITOR_KEY = 'countdown-visitor-id-v1';
 
