@@ -148,17 +148,51 @@ function getVisitorId() {
 
 const visitorId = getVisitorId();
 
+/* ---------- آدرس API ----------
+   روی دامنه‌ی Cloudflare، API همون‌جاست (same-origin).
+   روی آینه‌ی GitHub Pages، درخواست‌ها به Worker کلادفلر می‌رن؛
+   اول workers.dev امتحان می‌شه و اگه در دسترس نبود، دامنه‌ی اصلی. */
+const API_CANDIDATES = window.location.hostname.endsWith('.github.io')
+  ? ['https://count-down.sinamz.workers.dev', 'https://sinamz.dpdns.org']
+  : [''];
+let activeApiBase = null;
+
+async function apiFetch(path, options = {}) {
+  const bases = activeApiBase !== null ? [activeApiBase] : API_CANDIDATES;
+  let lastError = null;
+
+  for (const base of bases) {
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 6000);
+    try {
+      const response = await fetch(`${base}${path}`, {
+        cache: 'no-store',
+        ...options,
+        credentials: base ? 'omit' : 'same-origin',
+        signal: controller.signal,
+      });
+      window.clearTimeout(timeoutId);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (activeApiBase === null) activeApiBase = base;
+      return response;
+    } catch (error) {
+      window.clearTimeout(timeoutId);
+      lastError = error;
+    }
+  }
+
+  // شاید پایه‌ی قبلی موقتاً قطع شده؛ دفعه‌ی بعد دوباره همه رو امتحان کن
+  if (activeApiBase !== null) activeApiBase = null;
+  throw lastError || new Error('API unavailable');
+}
+
 function postJson(path, payload) {
-  return fetch(path, {
+  return apiFetch(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
     keepalive: true,
-    credentials: 'same-origin',
-  }).then((response) => {
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return response.json();
-  });
+  }).then((response) => response.json());
 }
 
 function currentPath() {
@@ -193,11 +227,8 @@ function restartAnimation(element, className) {
 }
 
 function loadSympathyStats() {
-  fetch('/api/stats', { cache: 'no-store', credentials: 'same-origin' })
-    .then((response) => {
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      return response.json();
-    })
+  apiFetch('/api/stats')
+    .then((response) => response.json())
     .then((data) => {
       const count = Number(data.sympathy);
       if (Number.isFinite(count)) serverSympathy = Math.max(serverSympathy, count);
