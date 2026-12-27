@@ -127,27 +127,63 @@ document.addEventListener('visibilitychange', () => {
 
 tick();
 
-/* ---------- دکمه‌ی همدردی 💔 ---------- */
-const SYMPATHY_KEY = 'konkur-sympathy-count-v1';
-let sympathyCount = 0;
+/* ---------- شناسه‌ی بازدیدکننده + ثبت بازدید ---------- */
+const VISITOR_KEY = 'countdown-visitor-id-v1';
 
-try {
-  const stored = Number.parseInt(window.localStorage.getItem(SYMPATHY_KEY) || '0', 10);
-  if (Number.isFinite(stored) && stored > 0) sympathyCount = stored;
-} catch (error) {
-  // اگه localStorage در دسترس نبود، شمارنده فقط توی همین صفحه کار می‌کنه.
-}
-
-function renderSympathy(value) {
-  els.sympathyCount.textContent = `${faNumber.format(value)} بار`;
-}
-
-function saveSympathy(value) {
+function getVisitorId() {
   try {
-    window.localStorage.setItem(SYMPATHY_KEY, String(value));
+    let id = window.localStorage.getItem(VISITOR_KEY);
+    if (!id) {
+      id =
+        window.crypto && typeof window.crypto.randomUUID === 'function'
+          ? window.crypto.randomUUID()
+          : `v-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      window.localStorage.setItem(VISITOR_KEY, id);
+    }
+    return id;
   } catch (error) {
-    // بی‌خیال؛ ذخیره‌نشدن شمارنده چیزی رو خراب نمی‌کنه.
+    return null;
   }
+}
+
+const visitorId = getVisitorId();
+
+function postJson(path, payload) {
+  return fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    keepalive: true,
+    credentials: 'same-origin',
+  }).then((response) => {
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return response.json();
+  });
+}
+
+function currentPath() {
+  return `${window.location.pathname}${window.location.search}`;
+}
+
+function trackVisit() {
+  postJson('/api/visit', {
+    path: currentPath(),
+    referrer: document.referrer || null,
+    visitorId,
+  }).catch((error) => console.warn('ثبت بازدید ناموفق بود:', error.message));
+}
+
+trackVisit();
+
+/* ---------- دکمه‌ی همدردی 💔 (شمارنده‌ی جهانی) ---------- */
+let serverSympathy = 0;
+let pendingSympathy = 0;
+let sympathyReady = false;
+let sympathyQueue = Promise.resolve();
+
+function renderSympathy() {
+  const total = serverSympathy + pendingSympathy;
+  els.sympathyCount.textContent = sympathyReady || pendingSympathy > 0 ? `${faNumber.format(total)} بار` : '— بار';
 }
 
 function restartAnimation(element, className) {
@@ -156,14 +192,48 @@ function restartAnimation(element, className) {
   element.classList.add(className);
 }
 
-renderSympathy(sympathyCount);
+function loadSympathyStats() {
+  fetch('/api/stats', { cache: 'no-store', credentials: 'same-origin' })
+    .then((response) => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return response.json();
+    })
+    .then((data) => {
+      const count = Number(data.sympathy);
+      if (Number.isFinite(count)) serverSympathy = Math.max(serverSympathy, count);
+      sympathyReady = true;
+      renderSympathy();
+    })
+    .catch((error) => {
+      console.warn('دریافت شمارنده‌ی همدردی ناموفق بود:', error.message);
+      renderSympathy();
+    });
+}
+
+renderSympathy();
+loadSympathyStats();
 
 els.sympathyBtn.addEventListener('click', () => {
-  sympathyCount += 1;
-  renderSympathy(sympathyCount);
-  saveSympathy(sympathyCount);
+  pendingSympathy += 1;
+  renderSympathy();
   restartAnimation(els.sympathyBtn, 'is-clicked');
   restartAnimation(els.sympathyCount, 'is-bumped');
+
+  // درخواست‌ها به‌ترتیب صف می‌شن تا عدد نمایش‌داده‌شده با شمارنده‌ی سرور هماهنگ بمونه
+  sympathyQueue = sympathyQueue.then(async () => {
+    try {
+      const data = await postJson('/api/sympathy', { path: currentPath(), visitorId });
+      const count = Number(data.count);
+      if (Number.isFinite(count)) serverSympathy = Math.max(serverSympathy, count);
+      else serverSympathy += 1;
+      sympathyReady = true;
+    } catch (error) {
+      console.warn('ثبت همدردی ناموفق بود:', error.message);
+    } finally {
+      pendingSympathy = Math.max(0, pendingSympathy - 1);
+      renderSympathy();
+    }
+  });
 });
 
 els.sympathyBtn.addEventListener('animationend', (event) => {
@@ -172,6 +242,15 @@ els.sympathyBtn.addEventListener('animationend', (event) => {
 
 els.sympathyCount.addEventListener('animationend', (event) => {
   if (event.animationName === 'countPop') els.sympathyCount.classList.remove('is-bumped');
+});
+
+// هر ۳۰ ثانیه شمارنده‌ی جهانی رو تازه کن تا کلیک بقیه هم دیده بشه
+window.setInterval(() => {
+  if (!document.hidden) loadSympathyStats();
+}, 30000);
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) loadSympathyStats();
 });
 
 /* ---------- افکت کلاسیک: مربع‌های مشکی پس از کلیک روی اجرام سه‌بعدی ---------- */

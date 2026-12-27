@@ -1,0 +1,18 @@
+name = "count-down"
+main = "src/worker.js"
+compatibility_date = "2025-09-01"
+workers_dev = true
+
+routes = [
+  { pattern = "sinamz.dpdns.org", custom_domain = true }
+]
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "count-down-db"
+database_id = "99850572-e098-4658-827a-0889a00bcaa2"
